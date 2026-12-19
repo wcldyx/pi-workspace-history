@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.4 - 2026-12-19
 
 - A new session no longer fails to start with "Unable to rebuild shadow repository" when another session's snapshot repository can't be cloned. It tries the next one and, if none works, starts with a fresh one (#17).
 - Moving an invalid workspace snapshot repository aside no longer breaks the history of sessions that share its objects, and the shared repository no longer deletes objects those sessions still use.
