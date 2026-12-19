@@ -3537,7 +3537,7 @@ async function testInvalidReusableShadowRepoIsQuarantinedAndRebuilt(): Promise<v
   }
 }
 
-async function testFailedShadowRepoRebuildDoesNotLeaveCanonicalRepo(): Promise<void> {
+async function testCorruptReusableSourceFallsBackToNextCandidate(): Promise<void> {
   const ctx1 = await createContext();
   try {
     const session1 = await createSession(ctx1);
@@ -3586,26 +3586,18 @@ async function testFailedShadowRepoRebuildDoesNotLeaveCanonicalRepo(): Promise<v
         fauxAssistantMessage("created after rebuild retry"),
       ]);
 
-      await assert.rejects(
-        session2.prompt("create after rebuild retry"),
-        /Unable to rebuild shadow repository[\s\S]*(?:tree|object|does not appear to be a git repository)/i,
-        "a corrupt reusable source should surface the Git rebuild failure",
-      );
-      assert.equal(await pathExists(session2GitDir), false, "failed rebuild should not leave a repo at the canonical path");
+      await session2.prompt("create after rebuild retry");
+      await waitFor(async () => await countSnapshots(session2, ctx2.cwd, "after") >= 1, "snapshot was not created after falling back to another source");
+      assert.equal(normalizeEol(await readFile(path.join(ctx2.cwd, "rebuild-retried.txt"), "utf8")), "retried\n");
+      await assertValidShadowRepo(session2GitDir, ctx2.cwd, "fallback shadow repo");
       const failedBuildDirs = (await readdir(sessionRoot, { withFileTypes: true }))
         .filter((entry) => entry.isDirectory() && entry.name.startsWith(".wh-"));
-      assert.equal(failedBuildDirs.length, 1, "failed rebuild should preserve its partial repo separately");
-      assert.equal(notifications.some((message) => /invalid.*rebuilt/i.test(message)), false, "failed rebuild should not claim recovery succeeded");
-
-      await rm(reusableGitDir, { recursive: true, force: true });
-      await session2.prompt("create after rebuild retry");
-      await waitFor(async () => await countSnapshots(session2, ctx2.cwd, "after") >= 1, "snapshot was not created after retrying shadow repo recovery");
-      assert.equal(normalizeEol(await readFile(path.join(ctx2.cwd, "rebuild-retried.txt"), "utf8")), "retried\n");
-      await assertValidShadowRepo(session2GitDir, ctx2.cwd, "retried shadow repo");
+      assert.equal(failedBuildDirs.length, 0, "a failed clone attempt should not leave a partial repo");
+      assert.equal(await pathExists(path.join(reusableGitDir, "HEAD")), true, "the corrupt reusable source should be left in place");
       assert.equal(
         notifications.filter((message) => /invalid.*rebuilt/i.test(message)).length,
         1,
-        "successful retry should report the earlier invalid repo recovery once",
+        "the invalid session repo recovery should be reported once",
       );
 
       session2.dispose();
@@ -3613,6 +3605,78 @@ async function testFailedShadowRepoRebuildDoesNotLeaveCanonicalRepo(): Promise<v
       ctx2.provider.unregister();
     }
   } finally {
+    await disposeContext(ctx1);
+  }
+}
+
+async function testQuarantinedWorkspaceRepoKeepsSharedSessionReposReadable(): Promise<void> {
+  const ctx1 = await createContext();
+  const extraContexts: TestContext[] = [];
+  try {
+    const writeAndShutdown = async (ctx: TestContext, file: string) => {
+      const session = await createSession(ctx);
+      ctx.provider.setResponses([
+        fauxAssistantMessage([fauxToolCall("write", { path: file, content: `${file}\n` })]),
+        fauxAssistantMessage(`created ${file}`),
+      ]);
+      await session.prompt(`create ${file}`);
+      await waitFor(async () => await countSnapshots(session, ctx.cwd, "after") >= 1, `snapshot for ${file} was not created`);
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      session.dispose();
+      return session;
+    };
+    const newContext = async () => {
+      const ctx = await createContextForWorkspace(ctx1.rootDir, ctx1.cwd);
+      extraContexts.push(ctx);
+      return ctx;
+    };
+    const assertReadable = async (gitDir: string, label: string) => {
+      await execFileAsync("git", ["--git-dir", gitDir, "fsck", "--connectivity-only", "--no-dangling"], { cwd: ctx1.cwd });
+      await execFileAsync("git", ["--git-dir", gitDir, "rev-list", "--objects", "HEAD"], { cwd: ctx1.cwd })
+        .catch((error) => assert.fail(`${label} history should stay readable: ${String(error)}`));
+    };
+
+    const session1 = await writeAndShutdown(ctx1, "first.txt");
+    const reusableGitDir = getReusableGitDir(session1, ctx1.cwd);
+    await waitFor(async () => await pathExists(path.join(reusableGitDir, "HEAD")), "workspace reusable repo was not created", 10000);
+
+    const ctx2 = await newContext();
+    const session2 = await writeAndShutdown(ctx2, "second.txt");
+    const session2GitDir = getShadowGitDir(session2, ctx2.cwd);
+    const alternatesFile = path.join(session2GitDir, "objects", "info", "alternates");
+    assert.equal(await pathExists(alternatesFile), true, "second session should borrow objects from the workspace repo");
+
+    // Any reason the workspace repo fails validation leads to quarantine.
+    await rm(path.join(reusableGitDir, "HEAD"), { force: true });
+
+    const ctx3 = await newContext();
+    const session3 = await writeAndShutdown(ctx3, "third.txt");
+    const workspaceRoot = path.dirname(reusableGitDir);
+    const quarantinedDirs = (await readdir(workspaceRoot, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith("repo.git.invalid-"));
+    assert.equal(quarantinedDirs.length, 1, "invalid workspace repo should be quarantined once");
+    assert.equal(
+      (await readFile(alternatesFile, "utf8")).trim().endsWith(`${quarantinedDirs[0]!.name}/objects`),
+      true,
+      "shared session repo should borrow from the quarantined copy",
+    );
+    await assertReadable(session2GitDir, "shared session repo");
+    await assertValidShadowRepo(getShadowGitDir(session3, ctx3.cwd), ctx3.cwd, "third session shadow repo");
+    await assertReadable(getShadowGitDir(session3, ctx3.cwd), "third session repo");
+
+    // A session repo already broken by an earlier quarantine must not block new sessions.
+    await writeFile(alternatesFile, `${path.join(workspaceRoot, "missing.git", "objects").split(path.sep).join("/")}\n`, "utf8");
+    await rm(path.join(workspaceRoot, quarantinedDirs[0]!.name), { recursive: true, force: true });
+    await rm(reusableGitDir, { recursive: true, force: true });
+    await rm(getShadowGitDir(session3, ctx3.cwd), { recursive: true, force: true });
+    await rm(getShadowGitDir(session1, ctx1.cwd), { recursive: true, force: true });
+    const ctx4 = await newContext();
+    const session4 = await writeAndShutdown(ctx4, "fourth.txt");
+    await assertValidShadowRepo(getShadowGitDir(session4, ctx4.cwd), ctx4.cwd, "session repo after broken candidate");
+  } finally {
+    for (const ctx of extraContexts) {
+      ctx.provider.unregister();
+    }
     await disposeContext(ctx1);
   }
 }
@@ -5374,7 +5438,8 @@ async function main(): Promise<void> {
     { name: "invalid current shadow repo is quarantined and rebuilt", run: testInvalidCurrentShadowRepoIsQuarantinedAndRebuilt },
     { name: "missing cached shadow repo is rebuilt", run: testMissingCachedShadowRepoIsRebuilt },
     { name: "invalid reusable shadow repo is quarantined and rebuilt", run: testInvalidReusableShadowRepoIsQuarantinedAndRebuilt },
-    { name: "failed shadow repo rebuild does not leave canonical repo", run: testFailedShadowRepoRebuildDoesNotLeaveCanonicalRepo },
+    { name: "corrupt reusable source falls back to next candidate", run: testCorruptReusableSourceFallsBackToNextCandidate },
+    { name: "quarantined workspace repo keeps shared session repos readable", run: testQuarantinedWorkspaceRepoKeepsSharedSessionReposReadable },
     { name: "old shadow repo lock is preserved until released", run: testOldShadowRepoLockIsPreserved },
     { name: "unicode paths survive undo and redo", run: testUnicodePathsSurviveUndoRedo },
     { name: "undo and redo block on unsnapshotted manual changes", run: testUndoAndRedoBlockOnUnsnapshottedManualChanges },

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A new session no longer fails to start with "Unable to rebuild shadow repository" when another session's snapshot repository can't be cloned. It tries the next one and, if none works, starts with a fresh one (#17).
+- Moving an invalid workspace snapshot repository aside no longer breaks the history of sessions that share its objects, and the shared repository no longer deletes objects those sessions still use.
+
 ## 0.5.3 - 2026-11-26
 
 - The extension no longer imports `@earendil-works/pi-tui`, so it loads in omp 19.2 and later, which dropped that package. `/diff` measures, wraps and reads keys itself and works the same in Pi (#16).

@@ -934,6 +934,70 @@ async function quarantineInvalidShadowGitDir(ctx: ExtensionContext, gitDir: stri
   return quarantineDir;
 }
 
+function isSameFilesystemPath(left: string, right: string): boolean {
+  const normalizedLeft = path.resolve(left);
+  const normalizedRight = path.resolve(right);
+  return process.platform === "win32"
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+// Session repos cloned with `--shared` borrow objects from the workspace repo
+// through `objects/info/alternates`. Point them at the quarantined copy so
+// moving the workspace repo aside does not break their history.
+async function relinkSharedShadowRepos(
+  ctx: ExtensionContext,
+  sessionsRoot: string,
+  fromGitDir: string,
+  toGitDir: string,
+  state?: RuntimeState,
+): Promise<void> {
+  const fromObjectsDir = path.join(fromGitDir, "objects");
+  const toObjectsDir = path.join(toGitDir, "objects").split(path.sep).join("/");
+  for (const sessionId of await listSubdirectories(sessionsRoot)) {
+    const objectsDir = path.join(sessionsRoot, sessionId, "repo.git", "objects");
+    const alternatesFile = path.join(objectsDir, "info", "alternates");
+    try {
+      let content: string;
+      try {
+        content = await readFile(alternatesFile, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          continue;
+        }
+        throw error;
+      }
+      let changed = false;
+      const lines = content.split(/\r?\n/).map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#") || !isSameFilesystemPath(path.resolve(objectsDir, trimmed), fromObjectsDir)) {
+          return line;
+        }
+        changed = true;
+        return toObjectsDir;
+      });
+      if (!changed) {
+        continue;
+      }
+      const temporaryFile = `${alternatesFile}.${process.pid}-${randomUUID()}.tmp`;
+      try {
+        await writeFile(temporaryFile, lines.join("\n"), "utf8");
+        await rename(temporaryFile, alternatesFile);
+      } finally {
+        await unlink(temporaryFile).catch(() => undefined);
+      }
+      await logLine(ctx, `relink shared repo alternates=${alternatesFile} to=${toObjectsDir}`, state);
+    } catch (error) {
+      await logLine(ctx, `relink shared repo failed alternates=${alternatesFile} error=${String(error)}`, state, true);
+    }
+  }
+}
+
+async function quarantineInvalidReusableShadowGitDir(ctx: ExtensionContext, paths: WorkspaceStoragePaths, state?: RuntimeState): Promise<void> {
+  const quarantineDir = await quarantineInvalidShadowGitDir(ctx, paths.reusableGitDir, state);
+  await relinkSharedShadowRepos(ctx, paths.sessionsRoot, paths.reusableGitDir, quarantineDir, state);
+}
+
 function notifyInvalidShadowRepoRecovery(ctx: ExtensionContext, state: RuntimeState | undefined, recoveredInCurrentCall: boolean): void {
   if (!recoveredInCurrentCall && !state?.invalidShadowRepoRecoveryPending) {
     return;
@@ -1045,15 +1109,23 @@ function isValidWorkspaceMeta(value: unknown, workspaceHash: string): value is W
     && isValidMetaTimestamp(value.lastUsedAt);
 }
 
-async function findReusableShadowGitDir(pi: ExtensionAPI, ctx: ExtensionContext, state?: RuntimeState): Promise<{ gitDir: string; shared: boolean } | undefined> {
+interface ReusableShadowGitDir {
+  gitDir: string;
+  shared: boolean;
+}
+
+// Yields reusable repos best first. Validation is lightweight, so a candidate
+// can still fail to clone; callers move on to the next one.
+async function* iterateReusableShadowGitDirs(pi: ExtensionAPI, ctx: ExtensionContext, state?: RuntimeState): AsyncGenerator<ReusableShadowGitDir> {
   const paths = await ensureStorageDirs(ctx, state);
   const currentSessionId = ctx.sessionManager.getSessionId();
   if (await exists(paths.reusableGitDir) && !await exists(path.join(paths.reusableGitDir, "index.lock"))) {
     if (await isReusableShadowGitDir(pi, ctx, paths.reusableGitDir, state)) {
       await logLine(ctx, `reuse workspace repo candidate gitDir=${paths.reusableGitDir}`, state);
-      return { gitDir: paths.reusableGitDir, shared: true };
+      yield { gitDir: paths.reusableGitDir, shared: true };
+    } else {
+      await quarantineInvalidReusableShadowGitDir(ctx, paths, state);
     }
-    await quarantineInvalidShadowGitDir(ctx, paths.reusableGitDir, state);
   }
 
   const sessionIds = await listSubdirectories(paths.sessionsRoot);
@@ -1078,11 +1150,10 @@ async function findReusableShadowGitDir(pi: ExtensionAPI, ctx: ExtensionContext,
       continue;
     }
     await logLine(ctx, `reuse session repo candidate gitDir=${candidate.gitDir}`, state);
-    return { gitDir: candidate.gitDir, shared: false };
+    yield { gitDir: candidate.gitDir, shared: false };
   }
 
   await logLine(ctx, `reuse repo unavailable workspaceGitDir=${paths.reusableGitDir} sessionCandidates=${candidates.length}`, state);
-  return undefined;
 }
 
 async function updateReusableShadowRepo(pi: ExtensionAPI, ctx: ExtensionContext, state?: RuntimeState): Promise<void> {
@@ -1092,7 +1163,7 @@ async function updateReusableShadowRepo(pi: ExtensionAPI, ctx: ExtensionContext,
   }
 
   if (await exists(paths.reusableGitDir) && !await isReusableShadowGitDir(pi, ctx, paths.reusableGitDir, state)) {
-    await quarantineInvalidShadowGitDir(ctx, paths.reusableGitDir, state);
+    await quarantineInvalidReusableShadowGitDir(ctx, paths, state);
   }
 
   if (!await exists(paths.reusableGitDir)) {
@@ -1102,7 +1173,9 @@ async function updateReusableShadowRepo(pi: ExtensionAPI, ctx: ExtensionContext,
   }
 
   const reusableHeadRef = await execGit(pi, ctx, ["--git-dir", paths.reusableGitDir, "symbolic-ref", "HEAD"]);
-  await execGit(pi, ctx, ["--git-dir", paths.reusableGitDir, "fetch", "--no-tags", paths.shadowGitDir, `+HEAD:${reusableHeadRef}`]);
+  // Session repos borrow objects from this repo, including ones the forced
+  // update makes unreachable here, so the automatic gc after fetch must not prune.
+  await execGit(pi, ctx, ["-c", "gc.pruneExpire=never", "--git-dir", paths.reusableGitDir, "fetch", "--no-tags", paths.shadowGitDir, `+HEAD:${reusableHeadRef}`]);
   await logLine(ctx, `update reusable repo fetched from=${paths.shadowGitDir} to=${paths.reusableGitDir}`, state);
 }
 
@@ -1874,7 +1947,7 @@ async function buildShadowGitDir(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   targetGitDir: string,
-  reusableGitDir: { gitDir: string; shared: boolean } | undefined,
+  reusableGitDir: ReusableShadowGitDir | undefined,
   state?: RuntimeState,
 ): Promise<void> {
   const buildGitDir = path.join(path.dirname(targetGitDir), `.wh-${randomUUID().slice(0, 8)}`);
@@ -1901,6 +1974,11 @@ async function buildShadowGitDir(
     }
     await rename(buildGitDir, targetGitDir);
   } catch (error) {
+    if (reusableGitDir) {
+      // The caller falls back to another source; nothing in this clone is unique.
+      await fsRm(buildGitDir, { recursive: true, force: true }).catch(() => undefined);
+      throw new Error(`Unable to clone shadow repository from ${reusableGitDir.gitDir}: ${String(error)}`, { cause: error });
+    }
     throw new Error(
       `Unable to rebuild shadow repository at ${targetGitDir}: ${String(error)} Any partial repository remains at ${buildGitDir}.`,
       { cause: error },
@@ -1944,8 +2022,19 @@ async function ensureShadowRepo(pi: ExtensionAPI, ctx: ExtensionContext, state?:
     rebuiltInvalidRepo = true;
   }
 
-  const reusableGitDir = await findReusableShadowGitDir(pi, ctx, state);
-  await buildShadowGitDir(pi, ctx, paths.shadowGitDir, reusableGitDir, state);
+  let reusableGitDir: ReusableShadowGitDir | undefined;
+  for await (const candidate of iterateReusableShadowGitDirs(pi, ctx, state)) {
+    try {
+      await buildShadowGitDir(pi, ctx, paths.shadowGitDir, candidate, state);
+      reusableGitDir = candidate;
+      break;
+    } catch (error) {
+      await logLine(ctx, `clone repo candidate failed from=${candidate.gitDir} error=${String(error)}`, state, true);
+    }
+  }
+  if (!reusableGitDir) {
+    await buildShadowGitDir(pi, ctx, paths.shadowGitDir, undefined, state);
+  }
   if (reusableGitDir) {
     await logLine(ctx, `clone repo session=${ctx.sessionManager.getSessionId()} shared=${String(reusableGitDir.shared)} from=${reusableGitDir.gitDir} gitDir=${paths.shadowGitDir}`, state);
   } else {
